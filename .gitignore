@@ -18,3 +18,4 @@ android/build/
 *.jks
 *.apk
 *.apk.idsig
+!releases/Nekorabli.apk
