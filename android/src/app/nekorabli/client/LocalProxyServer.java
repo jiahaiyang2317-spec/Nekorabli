@@ -2,6 +2,7 @@ package app.nekorabli.client;
 
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+import android.webkit.WebResourceResponse;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -9,7 +10,9 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -110,6 +113,273 @@ public class LocalProxyServer {
         if (pool != null) {
             pool.shutdownNow();
         }
+    }
+
+    /**
+     * Serves static assets, JSON/XML APIs, and Range 206 media streams directly inside
+     * WebViewClient.shouldInterceptRequest on https://nekorabli.local/ without needing any
+     * loopback TCP socket or cleartext HTTP permission.
+     */
+    public WebResourceResponse interceptRequest(
+            String method,
+            String path,
+            String rawQuery,
+            Map<String, String> rawReqHeaders
+    ) {
+        Map<String, String> reqHeaders = new HashMap<>();
+        if (rawReqHeaders != null) {
+            for (Map.Entry<String, String> e : rawReqHeaders.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    reqHeaders.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
+                }
+            }
+        }
+
+        String safeMethod = method == null ? "GET" : method.toUpperCase(Locale.ROOT);
+        if ("OPTIONS".equals(safeMethod)) {
+            Map<String, String> hdrs = new HashMap<>();
+            hdrs.put("Access-Control-Allow-Origin", "*");
+            hdrs.put("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            hdrs.put("Access-Control-Allow-Headers", "Content-Type, Accept, Range");
+            return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content", hdrs, new ByteArrayInputStream(new byte[0]));
+        }
+
+        String cleanPath = (path == null || path.isEmpty()) ? "/" : path;
+        if (!cleanPath.startsWith("/api/")) {
+            return serveAssetWebResponse(cleanPath);
+        }
+
+        Map<String, String> query = parseQuery(rawQuery == null ? "" : rawQuery);
+        try {
+            if ("/api/video/stream".equals(cleanPath)) {
+                return interceptStreamMp4(query, reqHeaders);
+            }
+            if ("/api/video/dash-stream".equals(cleanPath)) {
+                return interceptDashStream(query, reqHeaders);
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            handleApi(safeMethod, cleanPath, query, reqHeaders, baos);
+            return parseHttpToWebResourceResponse(baos.toByteArray());
+        } catch (Exception e) {
+            return jsonErrorWebResponse(502, "UPSTREAM_ERROR",
+                    "请求上游接口失败: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+    }
+
+    private WebResourceResponse serveAssetWebResponse(String path) {
+        String clean = path;
+        if (clean.isEmpty() || "/".equals(clean)) clean = "/index.html";
+        if (clean.contains("..")) {
+            return jsonErrorWebResponse(400, "BAD_REQUEST", "Invalid path");
+        }
+        String assetPath = "web" + clean;
+        InputStream stream;
+        String resolvedPath = clean;
+        try {
+            stream = assets.open(assetPath);
+        } catch (IOException e) {
+            try {
+                stream = assets.open("web/index.html");
+                resolvedPath = "/index.html";
+            } catch (IOException ex) {
+                Map<String, String> hdrs = new HashMap<>();
+                hdrs.put("Access-Control-Allow-Origin", "*");
+                return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", hdrs,
+                        new ByteArrayInputStream("Asset not found".getBytes(StandardCharsets.UTF_8)));
+            }
+        }
+        String mime = guessPureMime(resolvedPath);
+        String encoding = isTextMime(mime) ? "UTF-8" : null;
+        Map<String, String> hdrs = new HashMap<>();
+        hdrs.put("Access-Control-Allow-Origin", "*");
+        hdrs.put("Cache-Control", resolvedPath.endsWith(".html") ? "no-store" : "public, max-age=300");
+        return new WebResourceResponse(mime, encoding, 200, "OK", hdrs, stream);
+    }
+
+    private WebResourceResponse interceptStreamMp4(Map<String, String> query, Map<String, String> reqHeaders) throws Exception {
+        String bvid = query.getOrDefault("bvid", "");
+        long cid = parseLong(query.get("cid"), 0);
+        int qn = (int) parseLong(query.get("qn"), 64);
+        String key = bvid + ":" + cid + ":" + qn;
+        String url = mp4UrlCache.get(key);
+        if (url == null) {
+            resolveMp4(bvid, cid, qn);
+            url = mp4UrlCache.get(key);
+        }
+        if (url == null || !isAllowedMediaHost(url)) {
+            return jsonErrorWebResponse(400, "BAD_REQUEST", "无效的视频流地址");
+        }
+        return openMediaWebResponse(url, reqHeaders.get("range"));
+    }
+
+    private WebResourceResponse interceptDashStream(Map<String, String> query, Map<String, String> reqHeaders) throws Exception {
+        String bvid = query.getOrDefault("bvid", "");
+        long cid = parseLong(query.get("cid"), 0);
+        int qn = (int) parseLong(query.get("qn"), 80);
+        int id = (int) parseLong(query.get("id"), 0);
+        String kind = query.getOrDefault("kind", "");
+        JSONObject dash = resolveDash(bvid, cid, qn);
+        if (dash == null) {
+            return jsonErrorWebResponse(404, "NOT_FOUND", "DASH 轨道不存在");
+        }
+        JSONArray arr = "audio".equals(kind) ? dash.optJSONArray("audio") : dash.optJSONArray("video");
+        String url = "";
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject t = arr.optJSONObject(i);
+                if (t != null && t.optInt("id") == id) {
+                    url = t.optString("url", "");
+                    break;
+                }
+            }
+        }
+        if (url.isEmpty() || !isAllowedMediaHost(url)) {
+            return jsonErrorWebResponse(400, "BAD_REQUEST", "无效的 DASH 轨道域名");
+        }
+        return openMediaWebResponse(url, reqHeaders.get("range"));
+    }
+
+    private WebResourceResponse openMediaWebResponse(String mediaUrl, String range) throws IOException {
+        final HttpURLConnection conn = (HttpURLConnection) new URL(mediaUrl).openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", UA);
+        conn.setRequestProperty("Referer", REFERER);
+        if (range != null && !range.isEmpty()) {
+            conn.setRequestProperty("Range", range);
+        }
+        int code = conn.getResponseCode();
+        String reason = code == 206 ? "Partial Content" : (code >= 400 ? "Error" : "OK");
+        String rawCt = conn.getContentType();
+        String mime = rawCt == null ? "video/mp4" : rawCt.split(";")[0].trim();
+
+        Map<String, String> hdrs = new HashMap<>();
+        hdrs.put("Accept-Ranges", "bytes");
+        hdrs.put("Access-Control-Allow-Origin", "*");
+        String contentRange = conn.getHeaderField("Content-Range");
+        if (contentRange != null && !contentRange.isEmpty()) {
+            hdrs.put("Content-Range", contentRange);
+        }
+        long contentLength = conn.getContentLengthLong();
+        if (contentLength >= 0) {
+            hdrs.put("Content-Length", String.valueOf(contentLength));
+        }
+        InputStream raw = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        if (raw == null) {
+            raw = new ByteArrayInputStream(new byte[0]);
+            conn.disconnect();
+            return new WebResourceResponse(mime, null, code, reason, hdrs, raw);
+        }
+        InputStream wrapped = new FilterInputStream(raw) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    conn.disconnect();
+                }
+            }
+        };
+        return new WebResourceResponse(mime, null, code, reason, hdrs, wrapped);
+    }
+
+    private WebResourceResponse parseHttpToWebResourceResponse(byte[] raw) {
+        int sep = -1;
+        for (int i = 0; i < raw.length - 3; i++) {
+            if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                sep = i;
+                break;
+            }
+        }
+        if (sep < 0) {
+            return jsonErrorWebResponse(502, "INTERNAL_ERROR", "Invalid internal proxy response");
+        }
+        String headerText = new String(raw, 0, sep, StandardCharsets.ISO_8859_1);
+        byte[] body = new byte[raw.length - sep - 4];
+        System.arraycopy(raw, sep + 4, body, 0, body.length);
+
+        String[] lines = headerText.split("\r\n");
+        int status = 200;
+        String reason = "OK";
+        if (lines.length > 0) {
+            String[] statusParts = lines[0].split(" ", 3);
+            if (statusParts.length >= 2) {
+                try {
+                    status = Integer.parseInt(statusParts[1]);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            if (statusParts.length >= 3) {
+                reason = statusParts[2];
+            }
+        }
+
+        String mime = "application/json";
+        String encoding = "UTF-8";
+        Map<String, String> hdrs = new HashMap<>();
+        hdrs.put("Access-Control-Allow-Origin", "*");
+        for (int i = 1; i < lines.length; i++) {
+            int colon = lines[i].indexOf(':');
+            if (colon <= 0) continue;
+            String k = lines[i].substring(0, colon).trim();
+            String v = lines[i].substring(colon + 1).trim();
+            if ("content-type".equalsIgnoreCase(k)) {
+                String[] ctParts = v.split(";", 2);
+                mime = ctParts[0].trim();
+                encoding = isTextMime(mime) ? "UTF-8" : null;
+            } else if (!"connection".equalsIgnoreCase(k)) {
+                hdrs.put(k, v);
+            }
+        }
+        return new WebResourceResponse(mime, encoding, status, reason, hdrs, new ByteArrayInputStream(body));
+    }
+
+    private WebResourceResponse jsonErrorWebResponse(int status, String code, String message) {
+        String body;
+        try {
+            JSONObject root = new JSONObject();
+            JSONObject err = new JSONObject();
+            err.put("code", code);
+            err.put("message", message);
+            root.put("error", err);
+            body = root.toString();
+        } catch (JSONException e) {
+            body = "{\"error\":{\"code\":\"" + code + "\",\"message\":\"error\"}}";
+        }
+        Map<String, String> hdrs = new HashMap<>();
+        hdrs.put("Access-Control-Allow-Origin", "*");
+        hdrs.put("Cache-Control", "no-store");
+        return new WebResourceResponse(
+                "application/json",
+                "UTF-8",
+                status,
+                status >= 400 ? "Error" : "OK",
+                hdrs,
+                new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8))
+        );
+    }
+
+    private static String guessPureMime(String path) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".html")) return "text/html";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        return "application/octet-stream";
+    }
+
+    private static boolean isTextMime(String mime) {
+        if (mime == null) return false;
+        String lower = mime.toLowerCase(Locale.ROOT);
+        return lower.startsWith("text/")
+                || lower.contains("json")
+                || lower.contains("xml")
+                || lower.contains("javascript");
     }
 
     private void handleClient(Socket socket) {

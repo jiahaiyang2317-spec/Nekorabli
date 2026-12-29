@@ -18,7 +18,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
-import android.view.WindowInsetsController;
 import android.webkit.ConsoleMessage;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
@@ -31,6 +30,7 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -42,17 +42,22 @@ import java.util.Collections;
 import java.util.List;
 
 public class MainActivity extends Activity {
+    private static final String APP_HOST = "nekorabli.local";
+    private static final String APP_ORIGIN = "https://" + APP_HOST;
+    private static final String APP_VERSION = "v0.7.0";
     private static final String PREFS_NAME = "nekorabli_prefs";
     private static final String KEY_LAST_CRASH = "last_crash_trace";
 
     private FrameLayout rootLayout;
     private WebView webView;
+    private LinearLayout loadingOverlay;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
-    private LocalProxyServer proxyServer;
+    private LocalProxyServer proxyEngine;
     private SharedPreferences prefs;
     private int originalOrientation;
     private volatile boolean destroyed;
+    private volatile boolean appMounted;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<String> diagLogs = Collections.synchronizedList(new ArrayList<>());
 
@@ -71,15 +76,15 @@ public class MainActivity extends Activity {
 
         String lastCrash = prefs.getString(KEY_LAST_CRASH, null);
         if (lastCrash != null && !lastCrash.isEmpty()) {
-            showDiagnosticScreen("检测到上次启动异常，请截图或复制发给开发者：", lastCrash, true);
+            showDiagnosticScreen("检测到上次启动异常（" + APP_VERSION + "）", lastCrash, true);
             return;
         }
 
-        startAppAsync();
+        startApp();
     }
 
     private void addLog(String msg) {
-        if (diagLogs.size() < 40) {
+        if (diagLogs.size() < 60) {
             diagLogs.add(msg);
         }
     }
@@ -98,44 +103,74 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void startAppAsync() {
+    private void startApp() {
         rootLayout.removeAllViews();
         diagLogs.clear();
+        appMounted = false;
+        mainHandler.removeCallbacksAndMessages(null);
 
-        TextView loading = new TextView(this);
-        loading.setText("Nekorabli 启动中...");
-        loading.setTextColor(Color.parseColor("#D4D4D8"));
-        loading.setTextSize(15);
-        loading.setGravity(Gravity.CENTER);
-        rootLayout.addView(loading, new FrameLayout.LayoutParams(
+        proxyEngine = new LocalProxyServer(getAssets(), prefs);
+        try {
+            initWebView();
+        } catch (Throwable t) {
+            showDiagnosticScreen("初始化 WebView 失败（" + APP_VERSION + "）", formatThrowable("initWebView", t), true);
+            return;
+        }
+
+        // Native loading overlay sits over WebView until React mounts cleanly.
+        loadingOverlay = buildLoadingOverlay();
+        rootLayout.addView(loadingOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        proxyServer = new LocalProxyServer(getAssets(), prefs);
-        new Thread(() -> {
-            try {
-                final int port = proxyServer.start();
-                addLog("Proxy started on 127.0.0.1:" + port);
-                runOnUiThread(() -> {
-                    if (destroyed) return;
-                    try {
-                        initWebView(port);
-                    } catch (Throwable t) {
-                        showDiagnosticScreen("初始化播放器界面失败", formatThrowable("WebView", t), false);
-                    }
-                });
-            } catch (Throwable t) {
-                runOnUiThread(() -> {
-                    if (destroyed) return;
-                    showDiagnosticScreen("启动本地代理服务失败", formatThrowable("LocalProxyServer", t), false);
-                });
-            }
-        }, "nekorabli-proxy-init").start();
+        scheduleMountChecks();
     }
 
-    private void initWebView(int port) {
-        rootLayout.removeAllViews();
+    private LinearLayout buildLoadingOverlay() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(Color.parseColor("#0F1113"));
+        box.setPadding(48, 48, 48, 48);
+
+        TextView brand = new TextView(this);
+        brand.setText("Nekorabli");
+        brand.setTextColor(Color.parseColor("#2DD4BF"));
+        brand.setTextSize(26);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        brand.setGravity(Gravity.CENTER);
+        box.addView(brand);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText(APP_VERSION + " · 正在加载界面...");
+        subtitle.setTextColor(Color.parseColor("#A1A1AA"));
+        subtitle.setTextSize(13);
+        subtitle.setPadding(0, 16, 0, 36);
+        subtitle.setGravity(Gravity.CENTER);
+        box.addView(subtitle);
+
+        ProgressBar spinner = new ProgressBar(this);
+        box.addView(spinner);
+        return box;
+    }
+
+    private void scheduleMountChecks() {
+        int[] delaysMs = {400, 1200, 2500, 5000};
+        for (int i = 0; i < delaysMs.length; i++) {
+            final boolean isFinal = (i == delaysMs.length - 1);
+            mainHandler.postDelayed(() -> {
+                if (destroyed || appMounted) return;
+                checkRootMounted(isFinal);
+            }, delaysMs[i]);
+        }
+    }
+
+    private void initWebView() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
+
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#0F1113"));
         rootLayout.addView(webView, new FrameLayout.LayoutParams(
@@ -148,26 +183,39 @@ public class MainActivity extends Activity {
         settings.setDomStorageEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(false);
-        settings.setUseWideViewPort(true);
-        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(false);
+        settings.setLoadWithOverviewMode(false);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
-        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        }
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        webView.setInitialScale(0);
 
-        final String localOrigin = "http://127.0.0.1:" + port;
-        addLog("Loading " + localOrigin + "/");
+        addLog("Mode: shouldInterceptRequest (" + APP_ORIGIN + ")");
         addLog("UA: " + settings.getUserAgentString());
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (uri != null && APP_HOST.equalsIgnoreCase(uri.getHost())) {
+                    String path = uri.getPath();
+                    String query = uri.getEncodedQuery();
+                    return proxyEngine.interceptRequest(
+                            request.getMethod(),
+                            path == null ? "/" : path,
+                            query == null ? "" : query,
+                            request.getRequestHeaders()
+                    );
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 if (uri == null) return false;
                 String host = uri.getHost();
-                if ("127.0.0.1".equals(host) || "localhost".equals(host)) {
+                if (APP_HOST.equalsIgnoreCase(host)) {
                     return false;
                 }
                 try {
@@ -200,7 +248,9 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 addLog("PAGE_FINISHED " + url);
-                mainHandler.postDelayed(() -> checkRootMounted(), 3000);
+                if (!appMounted) {
+                    checkRootMounted(false);
+                }
             }
         });
 
@@ -258,34 +308,45 @@ public class MainActivity extends Activity {
             }
         });
 
-        webView.loadUrl(localOrigin + "/");
+        webView.loadUrl(APP_ORIGIN + "/");
     }
 
-    private void checkRootMounted() {
-        if (destroyed || webView == null) return;
+    private void checkRootMounted(boolean showDiagIfEmpty) {
+        if (destroyed || webView == null || appMounted) return;
         try {
             webView.evaluateJavascript(
                     "(function(){var r=document.getElementById('root');return r?r.innerHTML.length:-1;})()",
                     value -> {
-                        if (destroyed) return;
-                        addLog("ROOT_HTML_LEN=" + value);
+                        if (destroyed || appMounted) return;
                         int len = -1;
                         try {
                             len = Integer.parseInt(value.replace("\"", "").trim());
                         } catch (Exception ignored) {
                         }
-                        if (len <= 0) {
-                            showDiagnosticScreen("页面未正常渲染（白屏/黑屏诊断）", buildDiagnosticText(), true);
+                        if (len > 0) {
+                            appMounted = true;
+                            if (loadingOverlay != null) {
+                                loadingOverlay.setVisibility(View.GONE);
+                                rootLayout.removeView(loadingOverlay);
+                                loadingOverlay = null;
+                            }
+                        } else if (showDiagIfEmpty) {
+                            addLog("ROOT_HTML_LEN=" + value);
+                            showDiagnosticScreen("页面未正常渲染（" + APP_VERSION + "）", buildDiagnosticText(), true);
                         }
                     }
             );
         } catch (Throwable t) {
             addLog("EVAL_ERR " + t.getMessage());
+            if (showDiagIfEmpty) {
+                showDiagnosticScreen("页面脚本检查失败（" + APP_VERSION + "）", buildDiagnosticText(), true);
+            }
         }
     }
 
     private String buildDiagnosticText() {
         StringBuilder sb = new StringBuilder();
+        sb.append("App: Nekorabli ").append(APP_VERSION).append("\n");
         sb.append("Android SDK: ").append(Build.VERSION.SDK_INT)
                 .append(" (").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append(")\n");
         sb.append("Logs:\n");
@@ -304,12 +365,6 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 window.setStatusBarColor(Color.parseColor("#0F1113"));
                 window.setNavigationBarColor(Color.parseColor("#0F1113"));
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                WindowInsetsController ctrl = window.getInsetsController();
-                if (ctrl != null) {
-                    ctrl.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
-                }
             }
         } catch (Throwable ignored) {
         }
@@ -353,7 +408,7 @@ public class MainActivity extends Activity {
             retryBtn.setText("重试启动");
             retryBtn.setOnClickListener(v -> {
                 prefs.edit().remove(KEY_LAST_CRASH).apply();
-                startAppAsync();
+                startApp();
             });
             btnRow.addView(retryBtn);
         }
@@ -383,6 +438,7 @@ public class MainActivity extends Activity {
     private static String formatThrowable(String context, Throwable t) {
         StringWriter sw = new StringWriter();
         PrintWriter pw = new PrintWriter(sw);
+        pw.println("App: Nekorabli " + APP_VERSION);
         pw.println("[" + context + "]");
         pw.println("Android SDK: " + Build.VERSION.SDK_INT + " (" + Build.MANUFACTURER + " " + Build.MODEL + ")");
         t.printStackTrace(pw);
@@ -418,8 +474,8 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         destroyed = true;
         mainHandler.removeCallbacksAndMessages(null);
-        if (proxyServer != null) {
-            proxyServer.stop();
+        if (proxyEngine != null) {
+            proxyEngine.stop();
         }
         if (webView != null) {
             webView.destroy();

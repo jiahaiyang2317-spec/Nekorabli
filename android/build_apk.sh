@@ -17,18 +17,19 @@ python3 - <<'PY' "$BUILD_DIR/assets/web/index.html"
 import re, sys
 p = sys.argv[1]
 s = open(p, "r", encoding="utf-8").read()
+# Strip external Google Fonts links so WebView never stalls on blocked font requests
 s = re.sub(r'\s*<link[^>]*fonts\.google[^>]*>\s*', '\n', s)
 s = re.sub(r'\s*<link[^>]*fonts\.gstatic[^>]*>\s*', '\n', s)
+# Strip crossorigin attributes so local shouldInterceptRequest assets stay strictly same-origin
+s = s.replace(' crossorigin', '')
 open(p, "w", encoding="utf-8").write(s)
 PY
 
-echo "[2/7] Generating fallback PNG launcher icon..."
-mkdir -p "$ANDROID_DIR/res/mipmap-xxxhdpi"
-python3 - <<'PY' "$ANDROID_DIR/res/mipmap-xxxhdpi/ic_launcher.png"
-import math, struct, sys, zlib
+echo "[2/7] Generating multi-density PNG launcher icons..."
+python3 - <<'PY' "$ANDROID_DIR/res"
+import os, struct, sys, zlib
 
-out_path = sys.argv[1]
-size = 192
+res_dir = sys.argv[1]
 bg = (15, 118, 110, 255)   # #0F766E
 fg = (255, 255, 255, 255)
 
@@ -47,32 +48,41 @@ def in_tri(px, py, ax, ay, bx, by, cx, cy):
     has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
     return not (has_neg and has_pos)
 
-raw = bytearray()
-for y in range(size):
-    raw.append(0)
-    for x in range(size):
-        nx = x / size * 32.0
-        ny = y / size * 32.0
-        if not in_round_rect(nx, ny, 16, 16, 14, 14, 4.5):
-            raw.extend((0, 0, 0, 0))
-            continue
-        # Main emblem silhouette: rounded body + ear notches
-        body = in_round_rect(nx, ny, 16, 19.2, 7.5, 4.6, 3.0)
-        left_ear = in_tri(nx, ny, 8.5, 19.0, 8.5, 11.8, 13.4, 15.2)
-        right_ear = in_tri(nx, ny, 23.5, 19.0, 23.5, 11.8, 18.6, 15.2)
-        play = in_tri(nx, ny, 14.3, 17.2, 18.9, 19.4, 14.3, 21.6)
-        if (body or left_ear or right_ear) and not play:
-            raw.extend(fg)
-        else:
-            raw.extend(bg)
-
 def chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
-with open(out_path, "wb") as f:
-    f.write(png)
+def render_icon(size, out_path):
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            nx = (x + 0.5) / size * 32.0
+            ny = (y + 0.5) / size * 32.0
+            if not in_round_rect(nx, ny, 16, 16, 14, 14, 4.5):
+                raw.extend((0, 0, 0, 0))
+                continue
+            body = in_round_rect(nx, ny, 16, 19.2, 7.5, 4.6, 3.0)
+            left_ear = in_tri(nx, ny, 8.5, 19.0, 8.5, 11.8, 13.4, 15.2)
+            right_ear = in_tri(nx, ny, 23.5, 19.0, 23.5, 11.8, 18.6, 15.2)
+            play = in_tri(nx, ny, 14.3, 17.2, 18.9, 19.4, 14.3, 21.6)
+            if (body or left_ear or right_ear) and not play:
+                raw.extend(fg)
+            else:
+                raw.extend(bg)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(png)
+
+for density, sz in [
+    ("mipmap-mdpi", 48),
+    ("mipmap-hdpi", 72),
+    ("mipmap-xhdpi", 96),
+    ("mipmap-xxhdpi", 144),
+    ("mipmap-xxxhdpi", 192),
+]:
+    render_icon(sz, os.path.join(res_dir, density, "ic_launcher.png"))
 PY
 
 echo "[3/7] Compiling and linking Android resources (aapt2)..."
@@ -123,5 +133,5 @@ fi
   "$BUILD_DIR/aligned.apk"
 
 "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
-"$BUILD_TOOLS/aapt2" dump badging "$OUT_APK" | head -n 8
+"$BUILD_TOOLS/aapt2" dump badging "$OUT_APK" | head -n 10
 ls -lh "$OUT_APK"
