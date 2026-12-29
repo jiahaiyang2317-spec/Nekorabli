@@ -1,0 +1,20 @@
+# Rust
+backend/target/
+backend/.env
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+
+# Logs & OS
+*.log
+.DS_Store
+
+# Android build outputs & signing keys
+android/build/
+*.keystore
+*.jks
+*.apk
+*.apk.idsig
